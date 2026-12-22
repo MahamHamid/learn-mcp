@@ -48,10 +48,8 @@ npx cf deploy
 
 ## Tested in
 
-- Claude:
-- ChatGPT:
-
-## Practice
+- Claude (Pro plan): the model called `greet` through the learn-mcp-step-01 connector. See claude.png.
+- ChatGPT (Free plan): the model called `greet` through the learn-mcp-step-01 custom MCP server. See chatgpt.png.
 
 ## Practice questions
 
