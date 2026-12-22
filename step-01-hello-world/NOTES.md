@@ -53,10 +53,14 @@ npx cf deploy
 
 ## Practice
 
-Practice:
+## Practice questions
+
+Practice: 1 D, 2 D, 3 A, 4 C, 5 A, 6 C, 7 B, 8 D, 9 B, 10 C, 11 D, 12 C, 13 B, 14 A, 15 C (12/15; missed 1, 13, 15)
 
 ## Reflection
 
-- What I learned:
-- What was hard and how I got past it:
-- What I will learn next on my own:
+What I learned: I built my first remote MCP server and deployed it on Cloudflare, and tested how both Claude and ChatGPT call my greet tool. The biggest learning point was that my concurrency test still passed when we moved the server to module level, which taught me that passing tests don't automatically mean the design is right.
+
+What was hard and how I got past it: At first I was lost with all the new tools: cf replacing wrangler, the MCP Inspector, and the workers.dev subdomain error during deploy. I handled it by asking Claude to explain every plan before I approved it, and by checking each step against the README myself.
+
+What I'll learn next on my own: I want to reread book lessons 17.1 and 17.4, since I got the questions on shared state and local vs remote servers wrong, and properly understand how server/discover and _meta work.
