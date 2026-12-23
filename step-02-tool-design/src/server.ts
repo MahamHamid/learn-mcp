@@ -179,7 +179,7 @@ export function createServer(notes: KVNamespace): McpServer {
 		{
 			title: "Save a new note",
 			description:
-				"Save a new account note about a customer, such as a call, a meeting or something to follow up. Returns the new note's ID. Use this when the user wants to write down, save or remember something. It can't change an existing note.",
+				"Write down, note or remember something about a customer account, such as a call, a meeting or a follow-up. Saves it as an account note shared with the sales team, not as a personal memory. Use this when the user mentions a customer and says things like 'write that down', 'note that' or 'remember this for the account'. Returns the new note's ID. It can't change an existing note.",
 			inputSchema: z.object({
 				title: z
 					.string({ error: BAD_TITLE })
