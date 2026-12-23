@@ -3,10 +3,16 @@ import { z } from "zod";
 
 const CATEGORIES = ["call", "meeting", "follow_up", "general"] as const;
 
+// What the model reads when an input is refused. Each says what to send instead.
+const BAD_ID =
+	"must be a note ID copied exactly from list_notes or create_note, not a title or customer name. Use list_notes to find it.";
+const BAD_TITLE = "must be a short title of 1 to 100 characters that includes the customer's name.";
+const BAD_BODY = "must be the text of the note, 1 to 5000 characters.";
+
 // The exact shape newNoteId() makes. A made-up ID is refused before KV is touched.
 const noteId = z
-	.string()
-	.regex(/^note_\d{13}_[0-9a-f]{8}$/)
+	.string({ error: BAD_ID })
+	.regex(/^note_\d{13}_[0-9a-f]{8}$/, { error: BAD_ID })
 	.describe(
 		"The note's ID, copied exactly from list_notes or create_note, e.g. 'note_8233567890123_a1b2c3d4'.",
 	);
@@ -34,13 +40,20 @@ function newNoteId(now: Date): string {
 	return `note_${reversedTime}_${crypto.randomUUID().slice(0, 8)}`;
 }
 
+// An error the model can read and act on: say what happened, then what to do next.
+function toolError(text: string) {
+	return { content: [{ type: "text" as const, text }], isError: true };
+}
+
 function noteNotFound(id: string) {
-	return {
-		content: [
-			{ type: "text" as const, text: `No note has the ID ${id}. Use list_notes to find valid IDs.` },
-		],
-		isError: true,
-	};
+	return toolError(`No note has the ID ${id}. Use list_notes to find valid IDs.`);
+}
+
+// KV itself failed. The real cause goes to the Worker's logs for us (never the
+// note's text), and the model gets plain advice.
+function storageFailed(tool: string, error: unknown, advice: string) {
+	console.error(`${tool}: KV failed`, error);
+	return toolError(advice);
 }
 
 // The factory: createMcpHandler calls this once for EVERY request, so each
@@ -91,7 +104,18 @@ export function createServer(notes: KVNamespace): McpServer {
 			},
 		},
 		async ({ limit, cursor }) => {
-			const page = await notes.list<NoteLabel>({ prefix: "note_", limit, cursor });
+			let page: KVNamespaceListResult<NoteLabel>;
+			try {
+				page = await notes.list<NoteLabel>({ prefix: "note_", limit, cursor });
+			} catch (error) {
+				return storageFailed(
+					"list_notes",
+					error,
+					cursor
+						? "Could not load that page. The cursor may be wrong or out of date. Call list_notes again without a cursor to start from the first page."
+						: "The notes store isn't responding, so no notes could be listed. Try again in a minute.",
+				);
+			}
 			// create_note always saves a label, so a key without one isn't one of our notes.
 			const found = page.keys.flatMap(({ name, metadata }) =>
 				metadata ? [{ id: name, ...metadata }] : [],
@@ -126,7 +150,16 @@ export function createServer(notes: KVNamespace): McpServer {
 			},
 		},
 		async ({ id }) => {
-			const note = await notes.get<StoredNote>(id, "json");
+			let note: StoredNote | null;
+			try {
+				note = await notes.get<StoredNote>(id, "json");
+			} catch (error) {
+				return storageFailed(
+					"get_note",
+					error,
+					"The notes store isn't responding, so the note could not be read. Try again in a minute.",
+				);
+			}
 			if (!note) return noteNotFound(id);
 			return {
 				// The full text goes in both places, because some clients read only one.
@@ -149,18 +182,18 @@ export function createServer(notes: KVNamespace): McpServer {
 				"Save a new account note about a customer, such as a call, a meeting or something to follow up. Returns the new note's ID. Use this when the user wants to write down, save or remember something. It can't change an existing note.",
 			inputSchema: z.object({
 				title: z
-					.string()
+					.string({ error: BAD_TITLE })
 					.trim()
-					.min(1)
-					.max(100)
+					.min(1, { error: BAD_TITLE })
+					.max(100, { error: BAD_TITLE })
 					.describe(
 						"A short title that includes the customer's name, e.g. 'Karachi Foods: price list'.",
 					),
 				body: z
-					.string()
+					.string({ error: BAD_BODY })
 					.trim()
-					.min(1)
-					.max(5000)
+					.min(1, { error: BAD_BODY })
+					.max(5000, { error: BAD_BODY })
 					.describe(
 						"The full text of the note, e.g. 'Called Ali, wants a price list on Friday.'",
 					),
@@ -186,7 +219,16 @@ export function createServer(notes: KVNamespace): McpServer {
 			const id = newNoteId(now);
 			const label: NoteLabel = { title, category, createdAt: now.toISOString() };
 			const note: StoredNote = { ...label, body };
-			await notes.put(id, JSON.stringify(note), { metadata: label });
+			try {
+				await notes.put(id, JSON.stringify(note), { metadata: label });
+			} catch (error) {
+				// The write may have landed before the failure, so a blind retry could save it twice.
+				return storageFailed(
+					"create_note",
+					error,
+					"The notes store had a problem, so the note may not have been saved. Wait a minute, then check list_notes for it before trying again, so it isn't saved twice.",
+				);
+			}
 			return {
 				content: [{ type: "text", text: `Saved note "${title}" with ID ${id}.` }],
 				structuredContent: { id, ...label },
@@ -213,9 +255,18 @@ export function createServer(notes: KVNamespace): McpServer {
 		async ({ id }) => {
 			// KV's delete succeeds even for a missing key, so read the note first
 			// to report honestly what was removed.
-			const note = await notes.get<StoredNote>(id, "json");
+			let note: StoredNote | null;
+			try {
+				note = await notes.get<StoredNote>(id, "json");
+				if (note) await notes.delete(id);
+			} catch (error) {
+				return storageFailed(
+					"delete_note",
+					error,
+					"The notes store had a problem, so the note may not have been deleted. It is safe to try the same delete again in a minute.",
+				);
+			}
 			if (!note) return noteNotFound(id);
-			await notes.delete(id);
 			return {
 				content: [{ type: "text", text: `Deleted note "${note.title}" (${id}).` }],
 				structuredContent: { id, title: note.title },

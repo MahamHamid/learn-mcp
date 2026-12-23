@@ -1,5 +1,5 @@
 import { env, exports } from "cloudflare:workers";
-import { beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 // The 2026-07-28 spec has no handshake: every request carries its own
 // protocol version, client info and capabilities in _meta.
@@ -62,6 +62,11 @@ function findId(text: string): string {
 beforeEach(async () => {
 	const { keys } = await env.NOTES.list();
 	await Promise.all(keys.map((key) => env.NOTES.delete(key.name)));
+});
+
+// Puts the real KV methods back after a test that made them fail.
+afterEach(() => {
+	vi.restoreAllMocks();
 });
 
 it("creates a note that get_note can read in a later request", async () => {
@@ -128,6 +133,53 @@ it("refuses input that breaks the schema, and saves nothing", async () => {
 		expect(Boolean(reply.error) || reply.result?.isError === true, JSON.stringify(args)).toBe(true);
 	}
 	expect((await env.NOTES.list()).keys).toHaveLength(0);
+});
+
+it("says what to do next when the input is wrong or the note is missing", async () => {
+	const cases: [string, Record<string, unknown>, string[]][] = [
+		["get_note", { id: "the Karachi one" }, ["id", "list_notes", "not a title"]],
+		["get_note", {}, ["id", "list_notes"]],
+		["get_note", { id: "note_8233567890123_a1b2c3d4" }, ["No note has the ID", "list_notes"]],
+		["delete_note", { id: "note_8233567890123_a1b2c3d4" }, ["No note has the ID", "list_notes"]],
+		["create_note", { body: "x" }, ["title", "1 to 100 characters"]],
+		["create_note", { title: "Karachi Foods" }, ["body", "1 to 5000 characters"]],
+		["create_note", { title: "a", body: "x", category: "phone" }, ["category", "follow_up"]],
+		["list_notes", { limit: 51 }, ["limit", "50"]],
+	];
+	for (const [name, args, expected] of cases) {
+		const { result } = await callTool(name, args);
+		expect(result?.isError, `${name} ${JSON.stringify(args)}`).toBe(true);
+		for (const words of expected) expect(result?.content[0]?.text).toContain(words);
+		// No code patterns or programmer language.
+		expect(result?.content[0]?.text).not.toMatch(/pattern|undefined/);
+	}
+});
+
+it("gives plain advice, not the raw error, when KV fails", async () => {
+	const id = findId(await callOk("create_note", { title: "Karachi Foods", body: "x" }));
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+	const raw = new Error("KV failed: 429 Too Many Requests");
+	vi.spyOn(env.NOTES, "list").mockRejectedValue(raw);
+	vi.spyOn(env.NOTES, "get").mockRejectedValue(raw);
+	vi.spyOn(env.NOTES, "put").mockRejectedValue(raw);
+
+	const cases: [string, Record<string, unknown>, string][] = [
+		["list_notes", {}, "Try again in a minute"],
+		["list_notes", { cursor: "junk" }, "without a cursor"],
+		["get_note", { id }, "Try again in a minute"],
+		["create_note", { title: "PRIVATE-TITLE", body: "PRIVATE-BODY" }, "check list_notes"],
+		["delete_note", { id }, "safe to try the same delete again"],
+	];
+	for (const [name, args, advice] of cases) {
+		const { result } = await callTool(name, args);
+		expect(result?.isError, name).toBe(true);
+		expect(result?.content[0]?.text).toContain(advice);
+		expect(result?.content[0]?.text).not.toContain("429");
+	}
+	// We still get the real cause in the logs, without the note's text.
+	expect(log).toHaveBeenCalledTimes(cases.length);
+	expect(log.mock.calls.every((call) => call[1] === raw)).toBe(true);
+	expect(JSON.stringify(log.mock.calls)).not.toContain("PRIVATE");
 });
 
 it("returns structured content that matches the text", async () => {
