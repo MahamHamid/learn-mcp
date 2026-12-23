@@ -9,11 +9,19 @@ const META = {
 	"io.modelcontextprotocol/clientCapabilities": {},
 };
 
-type ToolResult = { isError?: boolean; content: { type: string; text: string }[] };
-type RpcReply = { result?: ToolResult; error?: { message: string } };
+type ToolResult = {
+	isError?: boolean;
+	content: { type: string; text: string }[];
+	structuredContent?: Record<string, unknown>;
+};
+type RpcReply<T> = { result?: T; error?: { message: string } };
 
-// Calls a tool the way a real client does: over HTTP, through /mcp.
-async function callTool(name: string, args: Record<string, unknown>): Promise<RpcReply> {
+// Sends a request the way a real client does: over HTTP, through /mcp.
+async function rpc<T>(
+	method: string,
+	params: Record<string, unknown>,
+	extraHeaders: Record<string, string> = {},
+): Promise<RpcReply<T>> {
 	const response = await exports.default.fetch(
 		new Request("http://localhost/mcp", {
 			method: "POST",
@@ -23,18 +31,17 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<Rp
 				"Content-Type": "application/json",
 				Accept: "application/json, text/event-stream",
 				"MCP-Protocol-Version": "2026-07-28",
-				"Mcp-Method": "tools/call",
-				"Mcp-Name": name,
+				"Mcp-Method": method,
+				...extraHeaders,
 			},
-			body: JSON.stringify({
-				jsonrpc: "2.0",
-				id: 1,
-				method: "tools/call",
-				params: { name, arguments: args, _meta: META },
-			}),
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: META } }),
 		}),
 	);
-	return (await response.json()) as RpcReply;
+	return (await response.json()) as RpcReply<T>;
+}
+
+function callTool(name: string, args: Record<string, unknown>): Promise<RpcReply<ToolResult>> {
+	return rpc<ToolResult>("tools/call", { name, arguments: args }, { "Mcp-Name": name });
 }
 
 // For calls that should succeed: returns the text, and fails the test on any error.
@@ -121,6 +128,47 @@ it("refuses input that breaks the schema, and saves nothing", async () => {
 		expect(Boolean(reply.error) || reply.result?.isError === true, JSON.stringify(args)).toBe(true);
 	}
 	expect((await env.NOTES.list()).keys).toHaveLength(0);
+});
+
+it("returns structured content that matches the text", async () => {
+	const input = { title: "Karachi Foods", body: "Wants a price list.", category: "call" };
+	const created = (await callTool("create_note", input)).result?.structuredContent;
+	const id = created?.id as string;
+	const label = { title: input.title, category: "call", createdAt: created?.createdAt };
+	expect(created).toEqual({ id: expect.stringMatching(/^note_/), ...label });
+
+	const read = (await callTool("get_note", { id })).result;
+	expect(read?.structuredContent).toEqual({ id, ...label, body: input.body });
+	expect(read?.content[0]?.text).toContain(input.body);
+
+	const onlyPage = (await callTool("list_notes", {})).result?.structuredContent;
+	expect(onlyPage).toEqual({ notes: [{ id, ...label }] }); // no body, no nextCursor
+
+	await callOk("create_note", { title: "Second", body: "x" });
+	const page1 = (await callTool("list_notes", { limit: 1 })).result?.structuredContent;
+	expect(page1?.nextCursor).toEqual(expect.any(String));
+
+	const deleted = (await callTool("delete_note", { id })).result?.structuredContent;
+	expect(deleted).toEqual({ id, title: input.title });
+});
+
+it("tells clients which tools read, add and delete", async () => {
+	type Tool = { name: string; annotations?: object; outputSchema?: object };
+	const tools = (await rpc<{ tools: Tool[] }>("tools/list", {})).result?.tools ?? [];
+
+	const hints = (readOnly: boolean, destructive: boolean, idempotent: boolean) => ({
+		readOnlyHint: readOnly,
+		destructiveHint: destructive,
+		idempotentHint: idempotent,
+		openWorldHint: false,
+	});
+	expect(Object.fromEntries(tools.map((t) => [t.name, t.annotations]))).toEqual({
+		list_notes: hints(true, false, true),
+		get_note: hints(true, false, true),
+		create_note: hints(false, false, false),
+		delete_note: hints(false, true, true),
+	});
+	for (const tool of tools) expect(tool.outputSchema, tool.name).toBeDefined();
 });
 
 it("keeps 20 concurrent create_note calls separate", async () => {

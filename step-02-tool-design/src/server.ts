@@ -3,16 +3,6 @@ import { z } from "zod";
 
 const CATEGORIES = ["call", "meeting", "follow_up", "general"] as const;
 
-// What list_notes shows. It is saved as KV metadata, which list() returns
-// together with the keys, so listing never has to open each note.
-type NoteSummary = {
-	title: string;
-	category: (typeof CATEGORIES)[number];
-	createdAt: string;
-};
-
-type Note = NoteSummary & { body: string };
-
 // The exact shape newNoteId() makes. A made-up ID is refused before KV is touched.
 const noteId = z
 	.string()
@@ -20,6 +10,21 @@ const noteId = z
 	.describe(
 		"The note's ID, copied exactly from list_notes or create_note, e.g. 'note_8233567890123_a1b2c3d4'.",
 	);
+
+// One definition of a note's fields. The output schemas and the TypeScript types
+// both come from it, so they can't drift apart.
+const noteLabel = z.object({
+	title: z.string(),
+	category: z.enum(CATEGORIES),
+	createdAt: z.iso.datetime(),
+});
+const noteSummary = noteLabel.extend({ id: noteId });
+const fullNote = noteSummary.extend({ body: z.string() });
+
+// The label is saved as KV metadata, which list() returns together with the
+// keys, so listing never has to open each note.
+type NoteLabel = z.infer<typeof noteLabel>;
+type StoredNote = NoteLabel & { body: string };
 
 // KV always lists keys in sorted order. Counting down from a fixed maximum gives
 // newer notes smaller numbers, so they come first. The random part keeps two
@@ -71,19 +76,37 @@ export function createServer(notes: KVNamespace): McpServer {
 						"Where the next page starts, copied exactly from the previous list_notes result. Leave it out for the first page.",
 					),
 			}),
+			outputSchema: z.object({
+				notes: z.array(noteSummary),
+				nextCursor: z
+					.string()
+					.optional()
+					.describe("Pass this as cursor to get the next page. Missing on the last page."),
+			}),
+			annotations: {
+				readOnlyHint: true,
+				destructiveHint: false,
+				idempotentHint: true,
+				openWorldHint: false,
+			},
 		},
 		async ({ limit, cursor }) => {
-			const page = await notes.list<NoteSummary>({ prefix: "note_", limit, cursor });
-			const lines = page.keys.map(({ name, metadata }) =>
-				metadata
-					? `- ${name} | ${metadata.title} | ${metadata.category} | ${metadata.createdAt}`
-					: `- ${name}`,
+			const page = await notes.list<NoteLabel>({ prefix: "note_", limit, cursor });
+			// create_note always saves a label, so a key without one isn't one of our notes.
+			const found = page.keys.flatMap(({ name, metadata }) =>
+				metadata ? [{ id: name, ...metadata }] : [],
 			);
+			const nextCursor = page.list_complete ? undefined : page.cursor;
+
+			const lines = found.map((n) => `- ${n.id} | ${n.title} | ${n.category} | ${n.createdAt}`);
 			if (lines.length === 0) lines.push("No notes found.");
-			if (!page.list_complete) {
-				lines.push(`More notes are available. For the next page, use cursor: ${page.cursor}`);
+			if (nextCursor) {
+				lines.push(`More notes are available. For the next page, use cursor: ${nextCursor}`);
 			}
-			return { content: [{ type: "text", text: lines.join("\n") }] };
+			return {
+				content: [{ type: "text", text: lines.join("\n") }],
+				structuredContent: { notes: found, nextCursor },
+			};
 		},
 	);
 
@@ -94,17 +117,26 @@ export function createServer(notes: KVNamespace): McpServer {
 			description:
 				"Read one account note in full by its ID. Returns the title, category, date and full text. Use this when the user wants to know what a note says. If you don't have the ID, find it with list_notes.",
 			inputSchema: z.object({ id: noteId }),
+			outputSchema: fullNote,
+			annotations: {
+				readOnlyHint: true,
+				destructiveHint: false,
+				idempotentHint: true,
+				openWorldHint: false,
+			},
 		},
 		async ({ id }) => {
-			const note = await notes.get<Note>(id, "json");
+			const note = await notes.get<StoredNote>(id, "json");
 			if (!note) return noteNotFound(id);
 			return {
+				// The full text goes in both places, because some clients read only one.
 				content: [
 					{
 						type: "text",
 						text: `${note.title}\nCategory: ${note.category}\nCreated: ${note.createdAt}\n\n${note.body}`,
 					},
 				],
+				structuredContent: { id, ...note },
 			};
 		},
 	);
@@ -139,14 +171,26 @@ export function createServer(notes: KVNamespace): McpServer {
 						"What the note is about: 'call' for a phone call, 'meeting' for a meeting, 'follow_up' for something still to do, 'general' for anything else. Defaults to 'general'.",
 					),
 			}),
+			outputSchema: noteSummary,
+			annotations: {
+				readOnlyHint: false,
+				// It only adds. It never overwrites or removes a note.
+				destructiveHint: false,
+				// Calling it twice saves two notes, so a client shouldn't blindly retry.
+				idempotentHint: false,
+				openWorldHint: false,
+			},
 		},
 		async ({ title, body, category }) => {
 			const now = new Date();
 			const id = newNoteId(now);
-			const summary: NoteSummary = { title, category, createdAt: now.toISOString() };
-			const note: Note = { ...summary, body };
-			await notes.put(id, JSON.stringify(note), { metadata: summary });
-			return { content: [{ type: "text", text: `Saved note "${title}" with ID ${id}.` }] };
+			const label: NoteLabel = { title, category, createdAt: now.toISOString() };
+			const note: StoredNote = { ...label, body };
+			await notes.put(id, JSON.stringify(note), { metadata: label });
+			return {
+				content: [{ type: "text", text: `Saved note "${title}" with ID ${id}.` }],
+				structuredContent: { id, ...label },
+			};
 		},
 	);
 
@@ -157,14 +201,25 @@ export function createServer(notes: KVNamespace): McpServer {
 			description:
 				"Permanently delete one account note by its ID. This can't be undone. Returns the title of the deleted note. Use this only when the user asks to delete or remove a specific note. If you don't have the ID, find it with list_notes.",
 			inputSchema: z.object({ id: noteId }),
+			outputSchema: noteSummary.pick({ id: true, title: true }),
+			annotations: {
+				readOnlyHint: false,
+				destructiveHint: true,
+				// Deleting the same note again changes nothing more.
+				idempotentHint: true,
+				openWorldHint: false,
+			},
 		},
 		async ({ id }) => {
 			// KV's delete succeeds even for a missing key, so read the note first
 			// to report honestly what was removed.
-			const note = await notes.get<Note>(id, "json");
+			const note = await notes.get<StoredNote>(id, "json");
 			if (!note) return noteNotFound(id);
 			await notes.delete(id);
-			return { content: [{ type: "text", text: `Deleted note "${note.title}" (${id}).` }] };
+			return {
+				content: [{ type: "text", text: `Deleted note "${note.title}" (${id}).` }],
+				structuredContent: { id, title: note.title },
+			};
 		},
 	);
 
