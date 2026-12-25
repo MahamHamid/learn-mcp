@@ -1,5 +1,7 @@
+import { createExecutionContext } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import worker from "../src/index.ts";
 
 // The 2026-07-28 spec has no handshake: every request carries its own
 // protocol version, client info and capabilities in _meta.
@@ -14,15 +16,20 @@ type ToolResult = {
 	content: { type: string; text: string }[];
 	structuredContent?: Record<string, unknown>;
 };
-type RpcReply<T> = { result?: T; error?: { message: string } };
+type RpcReply<T> = { result?: T; error?: { code: number; message: string } };
+type ResourceList = {
+	resources: { uri: string; title?: string; mimeType?: string }[];
+	nextCursor?: string;
+};
+type ResourceRead = { contents: { uri: string; mimeType?: string; text: string }[] };
 
 // Sends a request the way a real client does: over HTTP, through /mcp.
-async function rpc<T>(
+function send(
 	method: string,
 	params: Record<string, unknown>,
 	extraHeaders: Record<string, string> = {},
-): Promise<RpcReply<T>> {
-	const response = await exports.default.fetch(
+): Promise<Response> {
+	return exports.default.fetch(
 		new Request("http://localhost/mcp", {
 			method: "POST",
 			headers: {
@@ -37,7 +44,18 @@ async function rpc<T>(
 			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: META } }),
 		}),
 	);
-	return (await response.json()) as RpcReply<T>;
+}
+
+async function rpc<T>(
+	method: string,
+	params: Record<string, unknown>,
+	extraHeaders: Record<string, string> = {},
+): Promise<RpcReply<T>> {
+	return (await (await send(method, params, extraHeaders)).json()) as RpcReply<T>;
+}
+
+function readResource(uri: string): Promise<RpcReply<ResourceRead>> {
+	return rpc<ResourceRead>("resources/read", { uri }, { "Mcp-Name": uri });
 }
 
 function callTool(name: string, args: Record<string, unknown>): Promise<RpcReply<ToolResult>> {
@@ -233,4 +251,114 @@ it("keeps 20 concurrent create_note calls separate", async () => {
 	for (const [i, id] of ids.entries()) {
 		expect(await callOk("get_note", { id })).toContain(`Body of ${titles[i]}`);
 	}
+});
+
+it("offers each note as a resource that can be listed and read", async () => {
+	const id = findId(
+		await callOk("create_note", { title: "Karachi Foods", body: "Wants a price list.", category: "call" }),
+	);
+	const uri = `note://${id}`;
+
+	const templates = await rpc<{ resourceTemplates: { uriTemplate: string }[] }>(
+		"resources/templates/list",
+		{},
+	);
+	expect(templates.result?.resourceTemplates.map((t) => t.uriTemplate)).toEqual(["note://{id}"]);
+
+	const list = await rpc<ResourceList>("resources/list", {});
+	expect(list.result?.resources).toMatchObject([
+		{ uri, title: "Karachi Foods", mimeType: "text/plain" },
+	]);
+	expect(JSON.stringify(list)).not.toContain("Wants a price list."); // the list has no full text
+
+	const read = await readResource(uri);
+	expect(read.result?.contents).toEqual([
+		{ uri, mimeType: "text/plain", text: await callOk("get_note", { id }) },
+	]);
+	expect(read.result?.contents[0]?.text).toContain("Wants a price list.");
+});
+
+it("pages through resources until every note has been listed", async () => {
+	// Saved straight to KV, because 51 create_note calls would be slow.
+	const ids = Array.from({ length: 51 }, (_, i) => `note_${8_000_000_000_000 + i}_a1b2c3d4`);
+	const label = { title: "Bulk", category: "general", createdAt: "2026-12-25T00:00:00.000Z" };
+	await Promise.all(ids.map((id) => env.NOTES.put(id, "{}", { metadata: label })));
+
+	const page1 = (await rpc<ResourceList>("resources/list", {})).result;
+	expect(page1?.resources).toHaveLength(50);
+	const page2 = (await rpc<ResourceList>("resources/list", { cursor: page1?.nextCursor })).result;
+	expect(page2?.nextCursor).toBeUndefined();
+
+	const listed = [...(page1?.resources ?? []), ...(page2?.resources ?? [])].map((r) => r.uri);
+	expect(listed).toEqual(ids.map((id) => `note://${id}`));
+});
+
+it("answers a missing or made-up resource with not found", async () => {
+	const uris = ["note://note_8233567890123_a1b2c3d4", "note://karachi-foods", "file://note_1"];
+	for (const uri of uris) {
+		const reply = await readResource(uri);
+		expect(reply.result, uri).toBeUndefined();
+		expect(reply.error, uri).toMatchObject({ code: -32602 });
+		expect(reply.error?.message, uri).toContain("not found");
+	}
+});
+
+it("hides the raw error when KV fails on a resource", async () => {
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+	const raw = new Error("KV failed: 429 Too Many Requests");
+	vi.spyOn(env.NOTES, "list").mockRejectedValue(raw);
+	vi.spyOn(env.NOTES, "get").mockRejectedValue(raw);
+
+	const cases: [RpcReply<unknown>, number, string][] = [
+		[await rpc("resources/list", {}), -32603, "Try again in a minute"],
+		[await rpc("resources/list", { cursor: "junk" }), -32602, "without a cursor"],
+		[await readResource("note://note_8233567890123_a1b2c3d4"), -32603, "Try again in a minute"],
+	];
+	for (const [reply, code, advice] of cases) {
+		expect(reply.error?.code).toBe(code);
+		expect(reply.error?.message).toContain(advice);
+		expect(reply.error?.message).not.toContain("429");
+	}
+	expect(log.mock.calls.every((call) => call[1] === raw)).toBe(true);
+	expect(log).toHaveBeenCalledTimes(cases.length);
+});
+
+it("tells a listening client when a note is created or deleted, and only then", async () => {
+	// The test runtime blocks a stream opened by one request from being written to
+	// by another, so here every call runs inside the test's own request. That checks
+	// when we notify. Delivery between separate requests is checked by hand with
+	// curl against npm run dev, where it works.
+	vi.spyOn(exports.default, "fetch").mockImplementation(async (request) =>
+		worker.fetch(request as Parameters<typeof worker.fetch>[0], env, createExecutionContext()),
+	);
+
+	const stream = await send("subscriptions/listen", {
+		notifications: { resourcesListChanged: true },
+	});
+	const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+	let received = "";
+	const count = () => received.split('"notifications/resources/list_changed"').length - 1;
+	const readUntil = async (done: () => boolean) => {
+		while (!done()) {
+			const { value, done: ended } = await reader.read();
+			if (ended) throw new Error(`Stream ended early: ${received}`);
+			received += value;
+		}
+	};
+
+	await readUntil(() => received.includes("notifications/subscriptions/acknowledged"));
+	expect(count()).toBe(0);
+
+	const id = findId(await callOk("create_note", { title: "Karachi Foods", body: "x" }));
+	await readUntil(() => count() === 1);
+
+	// None of these changes the list, so none may send anything.
+	await callOk("get_note", { id });
+	await callTool("create_note", { title: "No body" });
+	await callTool("delete_note", { id: "note_8233567890123_a1b2c3d4" });
+
+	await callOk("delete_note", { id });
+	await readUntil(() => count() >= 2);
+	expect(count()).toBe(2);
+	await reader.cancel();
 });

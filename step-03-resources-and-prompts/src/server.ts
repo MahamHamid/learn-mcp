@@ -1,4 +1,10 @@
-import { McpServer } from "@modelcontextprotocol/server";
+import {
+	McpServer,
+	ProtocolError,
+	ProtocolErrorCode,
+	ResourceNotFoundError,
+	ResourceTemplate,
+} from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 const CATEGORIES = ["call", "meeting", "follow_up", "general"] as const;
@@ -56,9 +62,29 @@ function storageFailed(tool: string, error: unknown, advice: string) {
 	return toolError(advice);
 }
 
+// Resources have no isError result like tools do, so a failure is thrown as an
+// MCP error. As above, only the logs get the real cause.
+function resourceFailed(method: string, error: unknown, code: ProtocolErrorCode, advice: string) {
+	console.error(`${method}: KV failed`, error);
+	return new ProtocolError(code, advice);
+}
+
+// create_note always saves a label, so a key without one isn't one of our notes.
+function toSummaries(page: KVNamespaceListResult<NoteLabel>) {
+	return page.keys.flatMap(({ name, metadata }) => (metadata ? [{ id: name, ...metadata }] : []));
+}
+
+// The same words whether the model calls get_note or a person attaches the note.
+function noteAsText(note: StoredNote): string {
+	return `${note.title}\nCategory: ${note.category}\nCreated: ${note.createdAt}\n\n${note.body}`;
+}
+
+const RESOURCES_PER_PAGE = 50;
+
 // The factory: createMcpHandler calls this once for EVERY request, so each
 // request gets its own fresh McpServer. The notes live in KV, never in here.
-export function createServer(notes: KVNamespace): McpServer {
+// onNotesChanged is called after a note is really created or deleted.
+export function createServer(notes: KVNamespace, onNotesChanged: () => void): McpServer {
 	const server = new McpServer({
 		name: "learn-mcp-step-03",
 		version: "0.1.0",
@@ -116,10 +142,7 @@ export function createServer(notes: KVNamespace): McpServer {
 						: "The notes store isn't responding, so no notes could be listed. Try again in a minute.",
 				);
 			}
-			// create_note always saves a label, so a key without one isn't one of our notes.
-			const found = page.keys.flatMap(({ name, metadata }) =>
-				metadata ? [{ id: name, ...metadata }] : [],
-			);
+			const found = toSummaries(page);
 			const nextCursor = page.list_complete ? undefined : page.cursor;
 
 			const lines = found.map((n) => `- ${n.id} | ${n.title} | ${n.category} | ${n.createdAt}`);
@@ -163,12 +186,7 @@ export function createServer(notes: KVNamespace): McpServer {
 			if (!note) return noteNotFound(id);
 			return {
 				// The full text goes in both places, because some clients read only one.
-				content: [
-					{
-						type: "text",
-						text: `${note.title}\nCategory: ${note.category}\nCreated: ${note.createdAt}\n\n${note.body}`,
-					},
-				],
+				content: [{ type: "text", text: noteAsText(note) }],
 				structuredContent: { id, ...note },
 			};
 		},
@@ -229,6 +247,7 @@ export function createServer(notes: KVNamespace): McpServer {
 					"The notes store had a problem, so the note may not have been saved. Wait a minute, then check list_notes for it before trying again, so it isn't saved twice.",
 				);
 			}
+			onNotesChanged();
 			return {
 				content: [{ type: "text", text: `Saved note "${title}" with ID ${id}.` }],
 				structuredContent: { id, ...label },
@@ -267,12 +286,78 @@ export function createServer(notes: KVNamespace): McpServer {
 				);
 			}
 			if (!note) return noteNotFound(id);
+			onNotesChanged();
 			return {
 				content: [{ type: "text", text: `Deleted note "${note.title}" (${id}).` }],
 				structuredContent: { id, title: note.title },
 			};
 		},
 	);
+
+	// Every note is also a resource: read-only text at a fixed address, which the
+	// app or the user attaches. Reading one must never change anything.
+	server.registerResource(
+		"note",
+		// No list callback here: the SDK's can't page, so resources/list is handled below.
+		new ResourceTemplate("note://{id}", { list: undefined }),
+		{
+			title: "Account note",
+			description: "One saved account note: its title, category, date and full text.",
+			mimeType: "text/plain",
+		},
+		async (uri, { id }) => {
+			// An address can be typed by hand, so check it before touching KV.
+			const parsed = noteId.safeParse(id);
+			if (!parsed.success) throw new ResourceNotFoundError(uri.href);
+			let note: StoredNote | null;
+			try {
+				note = await notes.get<StoredNote>(parsed.data, "json");
+			} catch (error) {
+				throw resourceFailed(
+					"resources/read",
+					error,
+					ProtocolErrorCode.InternalError,
+					"The notes store isn't responding, so the note could not be read. Try again in a minute.",
+				);
+			}
+			if (!note) throw new ResourceNotFoundError(uri.href);
+			return { contents: [{ uri: uri.href, mimeType: "text/plain", text: noteAsText(note) }] };
+		},
+	);
+
+	// Replaces the SDK's own resources/list, which ignores the cursor. This must
+	// come after registerResource, which installs the version being replaced.
+	server.server.setRequestHandler("resources/list", async (request) => {
+		const cursor = request.params?.cursor;
+		let page: KVNamespaceListResult<NoteLabel>;
+		try {
+			page = await notes.list<NoteLabel>({ prefix: "note_", limit: RESOURCES_PER_PAGE, cursor });
+		} catch (error) {
+			throw cursor
+				? resourceFailed(
+						"resources/list",
+						error,
+						ProtocolErrorCode.InvalidParams,
+						"Could not load that page. The cursor may be wrong or out of date. List again without a cursor.",
+					)
+				: resourceFailed(
+						"resources/list",
+						error,
+						ProtocolErrorCode.InternalError,
+						"The notes store isn't responding, so no notes could be listed. Try again in a minute.",
+					);
+		}
+		return {
+			resources: toSummaries(page).map((note) => ({
+				uri: `note://${note.id}`,
+				name: note.id,
+				title: note.title,
+				description: `Account note (${note.category}), created ${note.createdAt}`,
+				mimeType: "text/plain",
+			})),
+			nextCursor: page.list_complete ? undefined : page.cursor,
+		};
+	});
 
 	return server;
 }
