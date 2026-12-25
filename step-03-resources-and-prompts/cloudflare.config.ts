@@ -1,0 +1,18 @@
+import { bindings, defineConfig } from "cf/config";
+import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+
+export default defineConfig({
+	worker: {
+		// Each step deploys as its own Worker, so earlier steps stay live while they are graded.
+		name: "learn-mcp-step-03",
+		// Step 03 was created on 2026-12-25 (UTC), but the pinned local runtime (workerd)
+		// only supports dates up to 2026-12-22, so the tests can't start with a later one.
+		// No nodejs_compat flag: Node.js compatibility is on by default from 2026-08-04.
+		compatibilityDate: "2026-12-22",
+		entrypoint,
+		env: {
+			// The shared store for notes. The ID names the namespace; it is not a secret.
+			NOTES: bindings.kv({ id: "cc3c044e65844268af5002c59bba70da" }),
+		},
+	},
+});

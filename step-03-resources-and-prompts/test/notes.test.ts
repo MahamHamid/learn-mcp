@@ -1,0 +1,236 @@
+import { env, exports } from "cloudflare:workers";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+// The 2026-07-28 spec has no handshake: every request carries its own
+// protocol version, client info and capabilities in _meta.
+const META = {
+	"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+	"io.modelcontextprotocol/clientInfo": { name: "notes-test", version: "0.0.1" },
+	"io.modelcontextprotocol/clientCapabilities": {},
+};
+
+type ToolResult = {
+	isError?: boolean;
+	content: { type: string; text: string }[];
+	structuredContent?: Record<string, unknown>;
+};
+type RpcReply<T> = { result?: T; error?: { message: string } };
+
+// Sends a request the way a real client does: over HTTP, through /mcp.
+async function rpc<T>(
+	method: string,
+	params: Record<string, unknown>,
+	extraHeaders: Record<string, string> = {},
+): Promise<RpcReply<T>> {
+	const response = await exports.default.fetch(
+		new Request("http://localhost/mcp", {
+			method: "POST",
+			headers: {
+				// The handler checks Host (DNS-rebinding protection) and answers 403 without it.
+				Host: "localhost",
+				"Content-Type": "application/json",
+				Accept: "application/json, text/event-stream",
+				"MCP-Protocol-Version": "2026-07-28",
+				"Mcp-Method": method,
+				...extraHeaders,
+			},
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: META } }),
+		}),
+	);
+	return (await response.json()) as RpcReply<T>;
+}
+
+function callTool(name: string, args: Record<string, unknown>): Promise<RpcReply<ToolResult>> {
+	return rpc<ToolResult>("tools/call", { name, arguments: args }, { "Mcp-Name": name });
+}
+
+// For calls that should succeed: returns the text, and fails the test on any error.
+async function callOk(name: string, args: Record<string, unknown>): Promise<string> {
+	const reply = await callTool(name, args);
+	expect(reply.error).toBeUndefined();
+	expect(reply.result?.isError).toBeFalsy();
+	return reply.result?.content[0]?.text ?? "";
+}
+
+function findId(text: string): string {
+	const id = text.match(/note_\d{13}_[0-9a-f]{8}/)?.[0];
+	if (!id) throw new Error(`No note ID in: ${text}`);
+	return id;
+}
+
+// Start every test with an empty notebook (this is the simulated local KV).
+beforeEach(async () => {
+	const { keys } = await env.NOTES.list();
+	await Promise.all(keys.map((key) => env.NOTES.delete(key.name)));
+});
+
+// Puts the real KV methods back after a test that made them fail.
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+it("creates a note that get_note can read in a later request", async () => {
+	const id = findId(
+		await callOk("create_note", {
+			title: "Karachi Foods: price list",
+			body: "Called Ali, wants a price list on Friday.",
+			category: "call",
+		}),
+	);
+	const text = await callOk("get_note", { id });
+	expect(text).toContain("Karachi Foods: price list");
+	expect(text).toContain("Called Ali, wants a price list on Friday.");
+	expect(text).toContain("call");
+});
+
+it("lists IDs and titles without the full text", async () => {
+	const id = findId(await callOk("create_note", { title: "Lahore Mart", body: "SECRET-BODY" }));
+	const text = await callOk("list_notes", {});
+	expect(text).toContain(id);
+	expect(text).toContain("Lahore Mart");
+	expect(text).toContain("general"); // the default category
+	expect(text).not.toContain("SECRET-BODY");
+});
+
+it("lists newest first and pages with the cursor", async () => {
+	for (const title of ["first", "second", "third"]) {
+		await callOk("create_note", { title, body: "x" });
+		// IDs sort by millisecond, so make sure the clock moves on.
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	const page1 = await callOk("list_notes", { limit: 2 });
+	expect(page1.indexOf("third")).toBeGreaterThan(-1);
+	expect(page1.indexOf("third")).toBeLessThan(page1.indexOf("second"));
+	expect(page1).not.toContain("first");
+
+	const cursor = page1.match(/cursor: (\S+)/)?.[1];
+	expect(cursor).toBeTruthy();
+	const page2 = await callOk("list_notes", { limit: 2, cursor });
+	expect(page2).toContain("first");
+	expect(page2).not.toContain("third");
+});
+
+it("deletes one note and leaves the others", async () => {
+	const doomed = findId(await callOk("create_note", { title: "Delete me", body: "x" }));
+	const kept = findId(await callOk("create_note", { title: "Keep me", body: "x" }));
+	expect(await callOk("delete_note", { id: doomed })).toContain("Delete me");
+
+	expect((await callTool("get_note", { id: doomed })).result?.isError).toBe(true);
+	expect(await callOk("get_note", { id: kept })).toContain("Keep me");
+});
+
+it("refuses input that breaks the schema, and saves nothing", async () => {
+	const badCalls: [string, Record<string, unknown>][] = [
+		["create_note", { title: "", body: "x" }],
+		["create_note", { title: "No body" }],
+		["create_note", { title: "t".repeat(101), body: "x" }],
+		["create_note", { title: "Bad category", body: "x", category: "phone" }],
+		["get_note", { id: "the Karachi one" }],
+		["list_notes", { limit: 51 }],
+	];
+	for (const [name, args] of badCalls) {
+		const reply = await callTool(name, args);
+		expect(Boolean(reply.error) || reply.result?.isError === true, JSON.stringify(args)).toBe(true);
+	}
+	expect((await env.NOTES.list()).keys).toHaveLength(0);
+});
+
+it("says what to do next when the input is wrong or the note is missing", async () => {
+	const cases: [string, Record<string, unknown>, string[]][] = [
+		["get_note", { id: "the Karachi one" }, ["id", "list_notes", "not a title"]],
+		["get_note", {}, ["id", "list_notes"]],
+		["get_note", { id: "note_8233567890123_a1b2c3d4" }, ["No note has the ID", "list_notes"]],
+		["delete_note", { id: "note_8233567890123_a1b2c3d4" }, ["No note has the ID", "list_notes"]],
+		["create_note", { body: "x" }, ["title", "1 to 100 characters"]],
+		["create_note", { title: "Karachi Foods" }, ["body", "1 to 5000 characters"]],
+		["create_note", { title: "a", body: "x", category: "phone" }, ["category", "follow_up"]],
+		["list_notes", { limit: 51 }, ["limit", "50"]],
+	];
+	for (const [name, args, expected] of cases) {
+		const { result } = await callTool(name, args);
+		expect(result?.isError, `${name} ${JSON.stringify(args)}`).toBe(true);
+		for (const words of expected) expect(result?.content[0]?.text).toContain(words);
+		// No code patterns or programmer language.
+		expect(result?.content[0]?.text).not.toMatch(/pattern|undefined/);
+	}
+});
+
+it("gives plain advice, not the raw error, when KV fails", async () => {
+	const id = findId(await callOk("create_note", { title: "Karachi Foods", body: "x" }));
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+	const raw = new Error("KV failed: 429 Too Many Requests");
+	vi.spyOn(env.NOTES, "list").mockRejectedValue(raw);
+	vi.spyOn(env.NOTES, "get").mockRejectedValue(raw);
+	vi.spyOn(env.NOTES, "put").mockRejectedValue(raw);
+
+	const cases: [string, Record<string, unknown>, string][] = [
+		["list_notes", {}, "Try again in a minute"],
+		["list_notes", { cursor: "junk" }, "without a cursor"],
+		["get_note", { id }, "Try again in a minute"],
+		["create_note", { title: "PRIVATE-TITLE", body: "PRIVATE-BODY" }, "check list_notes"],
+		["delete_note", { id }, "safe to try the same delete again"],
+	];
+	for (const [name, args, advice] of cases) {
+		const { result } = await callTool(name, args);
+		expect(result?.isError, name).toBe(true);
+		expect(result?.content[0]?.text).toContain(advice);
+		expect(result?.content[0]?.text).not.toContain("429");
+	}
+	// We still get the real cause in the logs, without the note's text.
+	expect(log).toHaveBeenCalledTimes(cases.length);
+	expect(log.mock.calls.every((call) => call[1] === raw)).toBe(true);
+	expect(JSON.stringify(log.mock.calls)).not.toContain("PRIVATE");
+});
+
+it("returns structured content that matches the text", async () => {
+	const input = { title: "Karachi Foods", body: "Wants a price list.", category: "call" };
+	const created = (await callTool("create_note", input)).result?.structuredContent;
+	const id = created?.id as string;
+	const label = { title: input.title, category: "call", createdAt: created?.createdAt };
+	expect(created).toEqual({ id: expect.stringMatching(/^note_/), ...label });
+
+	const read = (await callTool("get_note", { id })).result;
+	expect(read?.structuredContent).toEqual({ id, ...label, body: input.body });
+	expect(read?.content[0]?.text).toContain(input.body);
+
+	const onlyPage = (await callTool("list_notes", {})).result?.structuredContent;
+	expect(onlyPage).toEqual({ notes: [{ id, ...label }] }); // no body, no nextCursor
+
+	await callOk("create_note", { title: "Second", body: "x" });
+	const page1 = (await callTool("list_notes", { limit: 1 })).result?.structuredContent;
+	expect(page1?.nextCursor).toEqual(expect.any(String));
+
+	const deleted = (await callTool("delete_note", { id })).result?.structuredContent;
+	expect(deleted).toEqual({ id, title: input.title });
+});
+
+it("tells clients which tools read, add and delete", async () => {
+	type Tool = { name: string; annotations?: object; outputSchema?: object };
+	const tools = (await rpc<{ tools: Tool[] }>("tools/list", {})).result?.tools ?? [];
+
+	const hints = (readOnly: boolean, destructive: boolean, idempotent: boolean) => ({
+		readOnlyHint: readOnly,
+		destructiveHint: destructive,
+		idempotentHint: idempotent,
+		openWorldHint: false,
+	});
+	expect(Object.fromEntries(tools.map((t) => [t.name, t.annotations]))).toEqual({
+		list_notes: hints(true, false, true),
+		get_note: hints(true, false, true),
+		create_note: hints(false, false, false),
+		delete_note: hints(false, true, true),
+	});
+	for (const tool of tools) expect(tool.outputSchema, tool.name).toBeDefined();
+});
+
+it("keeps 20 concurrent create_note calls separate", async () => {
+	const titles = Array.from({ length: 20 }, (_, i) => `User-${String(i + 1).padStart(2, "0")}`);
+	const replies = await Promise.all(
+		titles.map((title) => callOk("create_note", { title, body: `Body of ${title}` })),
+	);
+	const ids = replies.map(findId);
+	expect(new Set(ids).size).toBe(20);
+	for (const [i, id] of ids.entries()) {
+		expect(await callOk("get_note", { id })).toContain(`Body of ${titles[i]}`);
+	}
+});
