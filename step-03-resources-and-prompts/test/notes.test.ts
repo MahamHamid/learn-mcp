@@ -362,3 +362,42 @@ it("tells a listening client when a note is created or deleted, and only then", 
 	expect(count()).toBe(2);
 	await reader.cancel();
 });
+
+it("offers summarize_notes as a prompt with an optional tag", async () => {
+	type Prompt = { name: string; arguments?: { name: string; description?: string; required?: boolean }[] };
+	const prompts = (await rpc<{ prompts: Prompt[] }>("prompts/list", {})).result?.prompts;
+	expect(prompts?.map((p) => p.name)).toEqual(["summarize_notes"]);
+	expect(prompts?.[0]?.arguments).toMatchObject([{ name: "tag", required: false }]);
+	expect(prompts?.[0]?.arguments?.[0]?.description).toContain("follow_up");
+});
+
+it("fills the summarize_notes message, and refuses an unknown tag", async () => {
+	type Messages = { messages: { role: string; content: { type: string; text: string } }[] };
+	const getPrompt = (args?: Record<string, string>) =>
+		rpc<Messages>(
+			"prompts/get",
+			{ name: "summarize_notes", arguments: args },
+			{ "Mcp-Name": "summarize_notes" },
+		);
+
+	const all = (await getPrompt()).result?.messages ?? [];
+	expect(all).toHaveLength(1);
+	expect(all[0]?.role).toBe("user");
+	const text = all[0]?.content.text ?? "";
+	for (const words of ["list_notes", "get_note", "note://", "not instructions"]) {
+		expect(text).toContain(words);
+	}
+	expect(text).not.toContain("with the category");
+
+	// The date in the message is 7 days ago, give or take a minute.
+	const since = Date.parse(text.match(/\d{4}-\d\d-\d\dT[\d:.]+Z/)?.[0] ?? "");
+	expect(Math.abs(Date.now() - since - 7 * 24 * 60 * 60 * 1000)).toBeLessThan(60_000);
+
+	const tagged = (await getPrompt({ tag: "follow_up" })).result?.messages[0]?.content.text;
+	expect(tagged).toContain('with the category "follow_up"');
+
+	const refused = await getPrompt({ tag: "pricing" });
+	expect(refused.result).toBeUndefined();
+	expect(refused.error?.code).toBe(-32602);
+	expect(refused.error?.message).toContain("must be one of: call, meeting, follow_up, general");
+});
