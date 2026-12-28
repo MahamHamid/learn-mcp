@@ -396,6 +396,11 @@ it("fills the summarize_notes message, and refuses an unknown tag", async () => 
 	const tagged = (await getPrompt({ tag: "follow_up" })).result?.messages[0]?.content.text;
 	expect(tagged).toContain('with the category "follow_up"');
 
+	// Claude sends an empty tag when the box is left blank. It means all notes.
+	const blank = (await getPrompt({ tag: "" })).result?.messages[0]?.content.text;
+	expect(blank).toContain("Summarize our account notes");
+	expect(blank).not.toContain("with the category");
+
 	const refused = await getPrompt({ tag: "pricing" });
 	expect(refused.result).toBeUndefined();
 	expect(refused.error?.code).toBe(-32602);

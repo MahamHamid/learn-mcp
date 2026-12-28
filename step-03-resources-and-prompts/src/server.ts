@@ -384,8 +384,10 @@ export function createServer(notes: KVNamespace, onNotesChanged: () => void): Mc
 			title: "Summarize this week's notes",
 			description: "Summarize the account notes from the last 7 days, grouped by customer.",
 			argsSchema: z.object({
+				// A form left blank can arrive as "" instead of being left out (Claude's
+				// does), so "" is allowed and also means all notes.
 				tag: z
-					.enum(CATEGORIES, { error: BAD_TAG })
+					.enum([...CATEGORIES, ""], { error: BAD_TAG })
 					.optional()
 					// Clients see only this text, not the allowed values, so list them here.
 					.describe(
