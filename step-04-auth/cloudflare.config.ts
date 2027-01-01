@@ -14,6 +14,8 @@ export default defineConfig({
 			// The shared store for notes. The ID names the namespace; it is not a secret.
 			// This is learn-mcp-step-04-notes, separate from Step 03's store.
 			NOTES: bindings.kv({ id: "56c40030bcff4ab59882b16edbcae5df" }),
+			// The sign-in database, learn-mcp-step-04-auth: people, companies and roles, never notes.
+			AUTH_DB: bindings.d1({ id: "f68285e8-deaf-45ec-9b19-a22b960b3969" }),
 		},
 	},
 });
